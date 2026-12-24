@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sign In — ChronoForge Bell System</title>
+<link rel="stylesheet" href="style.css">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Oswald:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  .auth-shell {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 28px 18px;
+  }
+
+  .auth-card {
+    width: min(440px, 100%);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 34px 30px;
+    box-shadow: var(--shadow);
+  }
+
+  .auth-brand {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    margin-bottom: 24px;
+  }
+
+  .auth-brand .brand-mark {
+    width: 46px;
+    height: 46px;
+    flex-shrink: 0;
+  }
+
+  .auth-title {
+    font-family: Oswald, sans-serif;
+    font-size: 28px;
+    margin: 0 0 6px;
+    letter-spacing: .5px;
+  }
+
+  .auth-sub {
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.5;
+    margin: 0 0 22px;
+  }
+
+  .auth-form {
+    display: grid;
+    gap: 16px;
+  }
+
+  .pw-wrap {
+    position: relative;
+  }
+
+  .pw-wrap input {
+    padding-right: 64px;
+  }
+
+  .pw-toggle {
+    position: absolute;
+    right: 8px;
+    top: 50%;
+    transform: translateY(-50%);
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font-family: JetBrains Mono, monospace;
+    font-size: 11px;
+    padding: 6px 8px;
+    cursor: pointer;
+  }
+
+  .pw-toggle:hover {
+    color: var(--text);
+  }
+
+  .auth-badge {
+    display: inline-block;
+    font-family: JetBrains Mono, monospace;
+    font-size: 10px;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+    padding: 4px 8px;
+    border-radius: 4px;
+    border: 1px solid rgba(216,162,60,.45);
+    color: var(--accent-2);
+    background: rgba(216,162,60,.08);
+    margin-bottom: 12px;
+  }
+
+  .auth-foot {
+    margin-top: 20px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 12px;
+    text-align: center;
+    line-height: 1.5;
+  }
+
+  .auth-loading {
+    color: var(--muted);
+    text-align: center;
+    padding: 20px 0;
+    font-size: 13px;
+  }
+</style>
+</head>
+<body>
+<div class="plate-texture" aria-hidden="true"></div>
+
+<main class="auth-shell">
+  <div class="auth-card">
+    <div class="auth-brand">
+      <div class="brand-mark">
+        <svg viewBox="0 0 40 40" class="gear-icon" aria-hidden="true">
+          <circle cx="20" cy="20" r="7" fill="none" stroke="currentColor" stroke-width="2.5"/>
+          <g stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
+            <line x1="20" y1="2" x2="20" y2="9"/>
+            <line x1="20" y1="31" x2="20" y2="38"/>
+            <line x1="2" y1="20" x2="9" y2="20"/>
+            <line x1="31" y1="20" x2="38" y2="20"/>
+            <line x1="7.5" y1="7.5" x2="12.5" y2="12.5"/>
+            <line x1="27.5" y1="27.5" x2="32.5" y2="32.5"/>
+            <line x1="32.5" y1="7.5" x2="27.5" y2="12.5"/>
+            <line x1="12.5" y1="27.5" x2="7.5" y2="32.5"/>
+          </g>
+        </svg>
+      </div>
+      <div>
+        <div class="brand-name">CHRONO<span>FORGE</span></div>
+        <div class="brand-sub">Smart Institutional Bell System</div>
+      </div>
+    </div>
+
+    <div class="auth-loading" id="authLoading">Checking system status…</div>
+
+    <!-- First-Time Manager Setup -->
+    <div id="setupView" hidden>
+      <span class="auth-badge">First-Time Setup</span>
+      <h1 class="auth-title">Create Manager Account</h1>
+      <p class="auth-sub">
+        No manager exists yet. Create the single Manager account to manage schedules, ESP8266 settings, and user accounts.
+      </p>
+
+      <form class="auth-form" id="setupForm">
+        <label class="field">
+          <span>Full Name</span>
+          <input type="text" id="setupName" placeholder="e.g. Principal / Bell Manager" required autocomplete="name">
+        </label>
+        <label class="field">
+          <span>Username</span>
+          <input type="text" id="setupUsername" placeholder="e.g. manager" required autocomplete="username">
+        </label>
+        <label class="field">
+          <span>Password (min 6 characters)</span>
+          <div class="pw-wrap">
+            <input type="password" id="setupPassword" placeholder="Create a strong password" required minlength="6" autocomplete="new-password">
+            <button type="button" class="pw-toggle" data-toggle="setupPassword">SHOW</button>
+          </div>
+        </label>
+        <label class="field">
+          <span>Confirm Password</span>
+          <input type="password" id="setupConfirm" placeholder="Repeat password" required minlength="6" autocomplete="new-password">
+        </label>
+        <button type="submit" class="btn btn-primary btn-block" id="setupBtn">Create Manager &amp; Enter Dashboard</button>
+      </form>
+      <div class="alert alert-error" id="setupError" hidden></div>
+    </div>
+
+    <!-- Standard Sign In (Manager + Users) -->
+    <div id="loginView" hidden>
+      <h1 class="auth-title">Sign In</h1>
+      <p class="auth-sub">
+        Sign in with your Manager or User account to access the ChronoForge bell dashboard.
+      </p>
+
+      <form class="auth-form" id="loginForm">
+        <label class="field">
+          <span>Username</span>
+          <input type="text" id="loginUsername" placeholder="Enter username" required autocomplete="username">
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <div class="pw-wrap">
+            <input type="password" id="loginPassword" placeholder="Enter password" required autocomplete="current-password">
+            <button type="button" class="pw-toggle" data-toggle="loginPassword">SHOW</button>
+          </div>
+        </label>
+        <button type="submit" class="btn btn-primary btn-block" id="loginBtn">Sign In</button>
+      </form>
+      <div class="alert alert-error" id="loginError" hidden></div>
+
+      <p class="auth-foot">
+        Need an account? Ask your ChronoForge Manager to add you from the <strong>Users</strong> panel.
+      </p>
+    </div>
+  </div>
+</main>
+
+<script>
+  const loadingEl = document.getElementById("authLoading");
+  const setupView = document.getElementById("setupView");
+  const loginView = document.getElementById("loginView");
+
+  document.querySelectorAll("[data-toggle]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const input = document.getElementById(btn.dataset.toggle);
+      if (!input) return;
+      const isPw = input.type === "password";
+      input.type = isPw ? "text" : "password";
+      btn.textContent = isPw ? "HIDE" : "SHOW";
+    });
+  });
+
+  function showErr(id, msg) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = msg;
+    el.hidden = false;
+  }
+
+  function hideErr(id) {
+    const el = document.getElementById(id);
+    if (el) el.hidden = true;
+  }
+
+  async function initAuth() {
+    try {
+      const resp = await fetch("/api/auth/status", { credentials: "same-origin" });
+      const body = await resp.json();
+      const data = body.data || {};
+      if (data.authenticated) {
+        window.location.replace("/");
+        return;
+      }
+      loadingEl.hidden = true;
+      if (data.setup_required) {
+        setupView.hidden = false;
+        document.getElementById("setupName").focus();
+      } else {
+        loginView.hidden = false;
+        document.getElementById("loginUsername").focus();
+      }
+    } catch (e) {
+      loadingEl.hidden = true;
+      loginView.hidden = false;
+      showErr("loginError", "Cannot reach server. Please try again.");
+    }
+  }
+
+  document.getElementById("setupForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    hideErr("setupError");
+
+    const full_name = document.getElementById("setupName").value.trim();
+    const username = document.getElementById("setupUsername").value.trim();
+    const password = document.getElementById("setupPassword").value;
+    const confirm = document.getElementById("setupConfirm").value;
+
+    if (password !== confirm) {
+      showErr("setupError", "Passwords do not match.");
+      return;
+    }
+
+    const btn = document.getElementById("setupBtn");
+    btn.disabled = true;
+    btn.textContent = "Creating…";
+
+    try {
+      const resp = await fetch("/api/auth/setup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ full_name, username, password })
+      });
+      const body = await resp.json();
+      if (!resp.ok) {
+        throw new Error(body.message || "Setup failed.");
+      }
+      window.location.replace("/");
+    } catch (err) {
+      showErr("setupError", err.message);
+      btn.disabled = false;
+      btn.textContent = "Create Manager & Enter Dashboard";
+    }
+  });
+
+  document.getElementById("loginForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    hideErr("loginError");
+
+    const username = document.getElementById("loginUsername").value.trim();
+    const password = document.getElementById("loginPassword").value;
+
+    const btn = document.getElementById("loginBtn");
+    btn.disabled = true;
+    btn.textContent = "Signing in…";
+
+    try {
+      const resp = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ username, password })
+      });
+      const body = await resp.json();
+      if (!resp.ok) {
+        throw new Error(body.message || "Sign in failed.");
+      }
+      window.location.replace("/");
+    } catch (err) {
+      showErr("loginError", err.message);
+      btn.disabled = false;
+      btn.textContent = "Sign In";
+    }
+  });
+
+  initAuth();
+</script>
+</body>
+</html>

@@ -1,0 +1,28 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Secrets & environment
+.env
+*.env
+backend/.env
+
+# Local firmware scratch files with credentials
+*finalesp8266*
+
+# SQLite databases
+*.db
+data/*.db
+backend/*.db
+
+# Uploaded PDFs
+backend/uploads/*
+!backend/uploads/.gitkeep
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: chronoforge-bell
+    env: python
+    plan: free
+    buildCommand: pip install -r backend/requirements.txt
+    startCommand: gunicorn --chdir backend app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: DEFAULT_CONNECTION_MODE
+        value: cloud
+      - key: DEVICE_API_KEY
+        generateValue: true
+      - key: SECRET_KEY
+        generateValue: true
+      - key: FLASK_DEBUG
+        value: "false"
+      # Optional: set these in Render to auto-create the single Manager account on startup.
+      # If omitted, the first visit to /login shows the First-Time Manager Setup form.
+      # - key: MANAGER_USERNAME
+      #   value: manager
+      # - key: MANAGER_FULL_NAME
+      #   value: Bell Manager
+      # - key: MANAGER_PASSWORD
+      #   value: change-me-strong-password
