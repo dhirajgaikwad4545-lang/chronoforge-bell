@@ -1235,6 +1235,18 @@ async function refreshStatus() {
     }
 
 
+    if ($("#bsEspSchedules")) {
+
+      const sc = data.esp32?.schedule_count;
+      const sv = data.esp32?.schedule_version;
+      $("#bsEspSchedules").textContent =
+        typeof sc === "number"
+          ? `${sc} rows${sv ? ` (v${sv})` : ""}`
+          : "—";
+
+    }
+
+
     if ($("#bsHandshake")) {
 
       $("#bsHandshake").textContent =
