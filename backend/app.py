@@ -3836,7 +3836,9 @@ def device_sync():
     conn.close()
 
     latest_version = row["version"] if row else 0
-    needs_update = bool(row and row["version"] > device_version and row["status"] == "pending_sync")
+    # Always deliver a schedule in 'pending_sync' regardless of version number
+    # (prevents stuck schedules after Render free-tier DB resets!)
+    needs_update = bool(row and row["status"] == "pending_sync")
 
     # Also allow catching up a newly flashed device whose version is 0
     if row and device_version == 0 and row["status"] in ("active", "dispatched", "pending_sync"):

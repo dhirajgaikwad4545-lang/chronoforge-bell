@@ -53,7 +53,7 @@ const char* SERVER_BASE_URL   = "https://YOUR-APP.onrender.com"; // NO trailing 
 const char* DEVICE_API_KEY    = "YOUR_DEVICE_API_KEY";           // From Settings page
 
 // Timers
-const unsigned long SYNC_INTERVAL_MS          = 1500UL;   // Fast poll Render every 1.5s for near-instant Test Bell
+const unsigned long SYNC_INTERVAL_MS          = 3000UL;   // Poll Render every 3s (fast & heap-safe over TLS)
 const unsigned long HEARTBEAT_INTERVAL_MS     = 30000UL;  // Heartbeat every 30s
 const unsigned long SOPHOS_KEEPALIVE_MS       = 150000UL; // Sophos /live every 2.5 min
 const unsigned long PORTAL_RETRY_INTERVAL_MS  = 60000UL;  // Retry login if offline every 60s
@@ -96,7 +96,7 @@ const uint32_t MAGIC = 0xCF2026A2UL;
 bool bellActive = false;
 unsigned long bellStartedAt = 0;
 unsigned long activeBellDurationMs = BELL_RING_MS;
-long lastExecutedCmdId = -1;
+String lastExecutedCmdKey = "";
 long pendingBellAckCmdId = -1;
 unsigned long pendingBellAckDurationMs = 0;
 String lastTriggeredKey = "";
@@ -933,8 +933,13 @@ void pollCloudSync() {
       extractJsonString(resp, "type", cmdPos + 1, cmdEnd, cmdType);
 
       if (cmdId >= 0) {
+        String cmdCreatedAt = "";
+        extractJsonString(resp, "created_at", cmdPos + 1, cmdEnd, cmdCreatedAt);
+        // Combine id + created_at so Render free-tier DB resets never collide
+        String cmdKey = String(cmdId) + "@" + cmdCreatedAt;
+
         if (cmdType == "bell_test") {
-          if (cmdId != lastExecutedCmdId && !bellActive) {
+          if (cmdKey != lastExecutedCmdKey && !bellActive) {
             long durMs = TEST_BELL_RING_MS;
             int payloadPos = findKeyColon(resp, "payload", cmdPos + 1, cmdEnd);
             if (payloadPos >= 0 && payloadPos < cmdEnd && resp[payloadPos] == '{') {
@@ -946,17 +951,21 @@ void pollCloudSync() {
                 }
               }
             }
-            lastExecutedCmdId = cmdId;
+            lastExecutedCmdKey = cmdKey;
             pendingBellAckCmdId = cmdId;
             pendingBellAckDurationMs = (unsigned long)durMs;
+            Serial.printf("[CMD] Executing bell_test #%ld (%ld ms)\n", cmdId, durMs);
             // Start bell IMMEDIATELY — send ACK after relay turns OFF
             // so blocking HTTPS never delays relay shutoff!
             ringBell((unsigned long)durMs);
+          } else if (cmdKey == lastExecutedCmdKey && !bellActive && pendingBellAckCmdId < 0) {
+            // Unstick any command whose previous ACK failed over the network
+            sendCloudAck(true, -1, cmdId, "Bell test already executed");
           }
           return;
         } else if (cmdType == "clear_schedule") {
-          if (cmdId != lastExecutedCmdId) {
-            lastExecutedCmdId = cmdId;
+          if (cmdKey != lastExecutedCmdKey) {
+            lastExecutedCmdKey = cmdKey;
             clearScheduleData();
           }
           sendCloudAck(true, -1, cmdId, "Schedule cleared from EEPROM");
@@ -1115,6 +1124,20 @@ void loop() {
   if (millis() - lastScheduleCheck >= 500UL) {
     lastScheduleCheck = millis();
     checkAutomaticSchedule();
+  }
+
+  static unsigned long lastDiagPrint = 0;
+  if (millis() - lastDiagPrint >= 30000UL) {
+    lastDiagPrint = millis();
+    struct tm t;
+    bool tOk = getValidTime(t);
+    Serial.printf("[DIAG] WiFi=%d Net=%d Time=%s Schedules=%u Ver=v%u Bell=%d\n",
+                  WiFi.status() == WL_CONNECTED ? 1 : 0,
+                  internetReady ? 1 : 0,
+                  tOk ? getFormattedTime().c_str() : "UNSYNCED",
+                  data.count,
+                  data.scheduleVersion,
+                  bellActive ? 1 : 0);
   }
 
   yield();
