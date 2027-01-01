@@ -242,7 +242,7 @@ def init_db():
                 "3",
 
             "bell_test_duration_seconds":
-                "10",
+                "5",
 
             "mock_mode":
                 "false"
@@ -2831,7 +2831,7 @@ class ESP32Client:
 
         if mode == "cloud":
 
-            cmd_id = queue_device_command("bell_test", {"duration_ms": 10000})
+            cmd_id = queue_device_command("bell_test", {"duration_ms": 5000})
 
             return {
 
@@ -2849,7 +2849,7 @@ class ESP32Client:
 
                 "message":
                     "Bell test queued for ESP8266. "
-                    "It will ring for 10 seconds on the next poll."
+                    "It will ring for 5 seconds on the next poll."
             }
 
         self.refresh()
@@ -4947,7 +4947,7 @@ def get_settings():
         "bell_test_duration_seconds":
             get_setting(
                 "bell_test_duration_seconds",
-                "10"
+                "5"
             ),
 
         "mock_mode":

@@ -3456,7 +3456,7 @@ async function triggerBellTest() {
 
 
     button.textContent =
-      "Test Bell (10s)";
+      "Test Bell (5s)";
 
 
     refreshStatus();
@@ -3876,7 +3876,7 @@ async function loadSettings() {
 
       $("#cfgBellDuration").value =
         config.bell_test_duration_seconds ||
-        10;
+        5;
 
     }
 
@@ -3950,7 +3950,7 @@ if ($("#settingsForm")) {
 
             bell_test_duration_seconds:
               $("#cfgBellDuration")?.value ||
-              "10",
+              "5",
 
             mock_mode:
               $("#cfgMockMode")?.checked ||

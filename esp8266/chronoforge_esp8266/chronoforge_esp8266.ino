@@ -16,7 +16,7 @@
   - Zero-dependency JSON parser (safe static buffer — no stack overflow!)
   - EEPROM persistence (up to 50 schedule rows)
   - Automatic bell at scheduled END time only
-  - Manual bell test: exact 10 seconds (non-blocking)
+  - Manual bell test: exact 5 seconds (non-blocking)
   - Relay OFF immediately when Wi-Fi disconnects
 
   SECURITY NOTE:
@@ -60,10 +60,11 @@ const unsigned long PORTAL_RETRY_INTERVAL_MS  = 60000UL;  // Retry login if offl
 const unsigned long WIFI_RETRY_MS             = 15000UL;
 
 // Relay & EEPROM
-#define RELAY_PIN     D1
-#define BELL_RING_MS  10000UL
-#define EEPROM_SIZE   4096
-#define MAX_SCHEDULES 50
+#define RELAY_PIN         D1
+#define BELL_RING_MS      10000UL // Automatic scheduled bell duration: 10 seconds
+#define TEST_BELL_RING_MS 5000UL  // Manual Test Bell duration: 5 seconds
+#define EEPROM_SIZE       4096
+#define MAX_SCHEDULES     50
 
 const char* FIRMWARE_VERSION = "ChronoForge ESP8266 v2.1 Sophos";
 
@@ -94,6 +95,7 @@ const uint32_t MAGIC = 0xCF2026A2UL;
 
 bool bellActive = false;
 unsigned long bellStartedAt = 0;
+unsigned long activeBellDurationMs = BELL_RING_MS;
 String lastTriggeredKey = "";
 String lastCloudSyncAt = "";
 
@@ -123,7 +125,7 @@ void relayOff() {
   bellActive = false;
 }
 
-void ringBell() {
+void ringBell(unsigned long durationMs = BELL_RING_MS) {
   if (WiFi.status() != WL_CONNECTED) {
     relayOff();
     return;
@@ -131,7 +133,8 @@ void ringBell() {
   digitalWrite(RELAY_PIN, LOW); // Relay ON
   bellActive = true;
   bellStartedAt = millis();
-  Serial.println("[BELL] Relay ON (10 seconds)");
+  activeBellDurationMs = durationMs;
+  Serial.printf("[BELL] Relay ON (%lu seconds)\n", durationMs / 1000UL);
 }
 
 void startNTP() {
@@ -736,9 +739,9 @@ void handleBellTest() {
     server.send(503, "application/json", "{\"success\":false,\"error\":\"Wi-Fi disconnected\"}");
     return;
   }
-  ringBell();
+  ringBell(TEST_BELL_RING_MS);
   server.send(200, "application/json",
-              "{\"success\":true,\"duration_ms\":10000,\"message\":\"Bell ringing for 10 seconds\"}");
+              "{\"success\":true,\"duration_ms\":5000,\"message\":\"Bell ringing for 5 seconds\"}");
 }
 
 void handleScheduleClear() {
@@ -928,8 +931,8 @@ void pollCloudSync() {
 
       if (cmdId >= 0) {
         if (cmdType == "bell_test") {
-          ringBell();
-          sendCloudAck(true, -1, cmdId, "Bell ringing for 10 seconds");
+          ringBell(TEST_BELL_RING_MS);
+          sendCloudAck(true, -1, cmdId, "Bell ringing for 5 seconds");
         } else if (cmdType == "clear_schedule") {
           clearScheduleData();
           sendCloudAck(true, -1, cmdId, "Schedule cleared from EEPROM");
@@ -1070,7 +1073,7 @@ void loop() {
     }
   }
 
-  if (bellActive && millis() - bellStartedAt >= BELL_RING_MS) {
+  if (bellActive && millis() - bellStartedAt >= activeBellDurationMs) {
     relayOff();
     Serial.println("[BELL] Relay OFF");
   }
