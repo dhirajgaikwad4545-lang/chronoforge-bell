@@ -67,7 +67,7 @@ const unsigned long WIFI_RETRY_MS             = 15000UL;
 #define EEPROM_SIZE       4096
 #define MAX_SCHEDULES     50
 
-const char* FIRMWARE_VERSION = "ChronoForge ESP8266 v2.2 ReliableTime";
+const char* FIRMWARE_VERSION = "ChronoForge ESP8266 v2.3 ChunkSync";
 
 // ============================================================================
 // DATA STRUCTURES
@@ -959,7 +959,7 @@ void sendCloudAck(bool success, long scheduleVersion, long commandId, const Stri
 }
 
 void pollCloudSync() {
-  String path = String("/api/device/sync?version=") + String(data.scheduleVersion);
+  String path = String("/api/device/sync?compact=1&version=") + String(data.scheduleVersion);
   int code = 0;
   String resp;
 
@@ -991,13 +991,122 @@ void pollCloudSync() {
   if (needsUpdate) {
     long serverVersion = -1;
     extractJsonInt(resp, "schedule_version", rootStart + 1, rootEnd, serverVersion);
-    String err;
-    if (parseAndSaveScheduleJSON(resp, serverVersion, err)) {
+
+    // Fetch schedule ONE DAY at a time (~650 bytes each) instead of one 4.3KB TLS response!
+    // This completely prevents ESP8266 BearSSL/heap exhaustion.
+    const char* syncDays[] = {
+      "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"
+    };
+
+    static Schedule tempAll[MAX_SCHEDULES];
+    memset(tempAll, 0, sizeof(tempAll));
+    uint16_t totalCount = 0;
+    bool allOk = true;
+    String errMsg = "";
+
+    for (int d = 0; d < 6; d++) {
+      String dayPath = String("/api/device/schedule/day/") + syncDays[d];
+      int dayCode = 0;
+      String dayResp = "";
+      if (!cloudHttpRequest("GET", dayPath, "", dayCode, dayResp) || dayCode != 200) {
+        allOk = false;
+        errMsg = String("Failed fetching ") + syncDays[d] + " (HTTP " + dayCode + ")";
+        Serial.printf("[SYNC] %s (free heap=%u)\n", errMsg.c_str(), ESP.getFreeHeap());
+        break;
+      }
+
+      int dRootStart = skipWhitespace(dayResp, 0, (int)dayResp.length());
+      int dRootEnd = (dRootStart < (int)dayResp.length() && dayResp[dRootStart] == '{')
+                       ? findMatchingDelim(dayResp, dRootStart, '{', '}')
+                       : -1;
+      int dArrPos = (dRootEnd > dRootStart)
+                      ? findKeyColon(dayResp, "items", dRootStart + 1, dRootEnd)
+                      : -1;
+      int dArrEnd = (dArrPos >= 0 && dayResp[dArrPos] == '[')
+                      ? findMatchingDelim(dayResp, dArrPos, '[', ']')
+                      : -1;
+
+      if (dArrEnd < 0) {
+        allOk = false;
+        errMsg = String("Invalid JSON for ") + syncDays[d];
+        Serial.println("[SYNC] " + errMsg);
+        break;
+      }
+
+      int added = 0;
+      int pos = dArrPos + 1;
+      while (pos < dArrEnd) {
+        pos = skipWhitespace(dayResp, pos, dArrEnd);
+        if (pos >= dArrEnd) break;
+        if (dayResp[pos] == ',') { pos++; continue; }
+        if (dayResp[pos] != '{') { allOk = false; errMsg = "Bad item object"; break; }
+        int objEnd = findMatchingDelim(dayResp, pos, '{', '}');
+        if (objEnd < 0 || objEnd > dArrEnd) { allOk = false; errMsg = "Unclosed item"; break; }
+
+        String day, period, start, end, label, tone;
+        extractJsonString(dayResp, "day", pos + 1, objEnd, day);
+        if (!extractJsonString(dayResp, "period", pos + 1, objEnd, period)) {
+          long pNum = 0;
+          if (extractJsonInt(dayResp, "period", pos + 1, objEnd, pNum)) period = String(pNum);
+        }
+        extractJsonString(dayResp, "start", pos + 1, objEnd, start);
+        extractJsonString(dayResp, "end", pos + 1, objEnd, end);
+        extractJsonString(dayResp, "label", pos + 1, objEnd, label);
+        extractJsonString(dayResp, "tone", pos + 1, objEnd, tone);
+
+        day.trim(); day.toUpperCase();
+        period.trim(); start.trim(); end.trim(); label.trim(); tone.trim();
+
+        if (!isValidDayName(day) || period.length() == 0 ||
+            !isValidHHMM(start) || !isValidHHMM(end) ||
+            totalCount >= MAX_SCHEDULES) {
+          allOk = false;
+          errMsg = String("Invalid row on ") + syncDays[d];
+          break;
+        }
+
+        Schedule &s = tempAll[totalCount];
+        strlcpy(s.day, day.c_str(), sizeof(s.day));
+        strlcpy(s.period, period.c_str(), sizeof(s.period));
+        strlcpy(s.start, start.c_str(), sizeof(s.start));
+        strlcpy(s.end, end.c_str(), sizeof(s.end));
+        strlcpy(s.label, label.length() ? label.c_str() : "Period", sizeof(s.label));
+        strlcpy(s.tone, tone.length() ? tone.c_str() : "Short Ring", sizeof(s.tone));
+        totalCount++;
+        added++;
+        pos = objEnd + 1;
+      }
+
+      if (!allOk) break;
+      Serial.printf("[SYNC] %s: %d rows (total %u, heap=%u)\n",
+                    syncDays[d], added, totalCount, ESP.getFreeHeap());
+      yield();
+    }
+
+    if (allOk && totalCount > 0) {
+      memcpy(data.items, tempAll, sizeof(tempAll));
+      data.count = totalCount;
+      data.scheduleVersion = (serverVersion >= 0) ? (uint16_t)serverVersion : (data.scheduleVersion + 1);
+      saveSchedule();
+      Serial.printf("[SCHEDULE] Saved %u items (version v%u)\n",
+                    data.count, data.scheduleVersion);
+      struct tm nowTm;
+      if (getValidTime(nowTm)) {
+        const char* todayName = dayNames[nowTm.tm_wday];
+        Serial.printf("[SCHEDULE] Today (%s) end times:", todayName);
+        for (int i = 0; i < data.count; i++) {
+          if (strcmp(data.items[i].day, todayName) == 0) {
+            Serial.printf(" %s", data.items[i].end);
+          }
+        }
+        Serial.println();
+      }
       sendCloudAck(true, data.scheduleVersion, -1,
                    String("Synced ") + data.count + " schedule rows");
     } else {
-      Serial.printf("[CLOUD] Schedule parse failed: %s\n", err.c_str());
-      sendCloudAck(false, serverVersion, -1, err);
+      if (!errMsg.length()) errMsg = "Empty schedule received";
+      Serial.println("[SYNC] FAILED: " + errMsg);
+      sendCloudAck(false, serverVersion, -1, errMsg);
     }
   }
 

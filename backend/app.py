@@ -3844,6 +3844,8 @@ def device_sync():
     if row and device_version == 0 and row["status"] in ("active", "dispatched", "pending_sync"):
         needs_update = True
 
+    compact = str(request.args.get("compact", "")).strip().lower() in ("1", "true", "yes")
+
     response_payload = {
         "success": True,
         "server_time": now,
@@ -3855,12 +3857,83 @@ def device_sync():
 
     if needs_update and row:
         try:
-            response_payload["items"] = json.loads(row["items_json"])
+            all_items = json.loads(row["items_json"])
         except Exception:
-            response_payload["items"] = []
+            all_items = []
             response_payload["needs_schedule_update"] = False
 
+        if compact:
+            # Tiny ~220-byte response: ESP8266 fetches each day separately (~650 bytes/req)
+            # to avoid BearSSL/heap exhaustion on ESP8266!
+            days_present = []
+            for item in all_items:
+                d = str(item.get("day", "")).strip().upper()
+                if d and d not in days_present:
+                    days_present.append(d)
+            response_payload["total_items"] = len(all_items)
+            response_payload["days"] = days_present
+        else:
+            response_payload["items"] = all_items
+
     return jsonify(response_payload)
+
+
+@app.route(
+    "/api/device/schedule/day/<day_name>",
+    methods=["GET"]
+)
+def device_schedule_by_day(day_name):
+
+    if not require_device_auth():
+
+        return jsonify({
+            "success": False,
+            "message": "Unauthorized device key."
+        }), 401
+
+    target_day = str(day_name or "").strip().upper()
+    if target_day not in DAY_NAMES:
+        return jsonify({
+            "success": False,
+            "message": "Invalid day name."
+        }), 400
+
+    conn = get_db()
+    row = conn.execute(
+        """
+        SELECT *
+        FROM schedules
+        WHERE status IN ('pending_sync', 'active', 'dispatched')
+        ORDER BY id DESC
+        LIMIT 1
+        """
+    ).fetchone()
+    conn.close()
+
+    if row is None:
+        return jsonify({
+            "success": True,
+            "schedule_version": 0,
+            "day": target_day,
+            "items": []
+        })
+
+    try:
+        all_items = json.loads(row["items_json"])
+    except Exception:
+        all_items = []
+
+    day_items = [
+        item for item in all_items
+        if str(item.get("day", "")).strip().upper() == target_day
+    ]
+
+    return jsonify({
+        "success": True,
+        "schedule_version": row["version"],
+        "day": target_day,
+        "items": day_items
+    })
 
 
 @app.route(

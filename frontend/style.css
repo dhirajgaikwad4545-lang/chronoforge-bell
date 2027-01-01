@@ -70,9 +70,10 @@ button {
 .topbar {
   min-height: 72px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 25px;
-  padding: 12px 25px;
+  gap: 12px 18px;
+  padding: 12px 22px;
   border-bottom: 1px solid var(--border);
   background: rgba(11,14,16,.96);
   position: sticky;
@@ -83,8 +84,9 @@ button {
 .brand {
   display: flex;
   align-items: center;
-  gap: 12px;
-  min-width: 250px;
+  gap: 10px;
+  min-width: 200px;
+  flex-shrink: 0;
 }
 
 .brand-mark {
@@ -118,6 +120,7 @@ button {
 
 .main-nav {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   flex: 1;
@@ -127,8 +130,9 @@ button {
   border: 0;
   background: transparent;
   color: var(--muted);
-  padding: 10px 13px;
+  padding: 9px 11px;
   border-radius: 6px;
+  white-space: nowrap;
 }
 
 .nav-link:hover,
