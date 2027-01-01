@@ -53,7 +53,7 @@ const char* SERVER_BASE_URL   = "https://YOUR-APP.onrender.com"; // NO trailing 
 const char* DEVICE_API_KEY    = "YOUR_DEVICE_API_KEY";           // From Settings page
 
 // Timers
-const unsigned long SYNC_INTERVAL_MS          = 10000UL;  // Poll Render every 10s
+const unsigned long SYNC_INTERVAL_MS          = 1500UL;   // Fast poll Render every 1.5s for near-instant Test Bell
 const unsigned long HEARTBEAT_INTERVAL_MS     = 30000UL;  // Heartbeat every 30s
 const unsigned long SOPHOS_KEEPALIVE_MS       = 150000UL; // Sophos /live every 2.5 min
 const unsigned long PORTAL_RETRY_INTERVAL_MS  = 60000UL;  // Retry login if offline every 60s
@@ -96,6 +96,9 @@ const uint32_t MAGIC = 0xCF2026A2UL;
 bool bellActive = false;
 unsigned long bellStartedAt = 0;
 unsigned long activeBellDurationMs = BELL_RING_MS;
+long lastExecutedCmdId = -1;
+long pendingBellAckCmdId = -1;
+unsigned long pendingBellAckDurationMs = 0;
 String lastTriggeredKey = "";
 String lastCloudSyncAt = "";
 
@@ -931,10 +934,31 @@ void pollCloudSync() {
 
       if (cmdId >= 0) {
         if (cmdType == "bell_test") {
-          ringBell(TEST_BELL_RING_MS);
-          sendCloudAck(true, -1, cmdId, "Bell ringing for 5 seconds");
+          if (cmdId != lastExecutedCmdId && !bellActive) {
+            long durMs = TEST_BELL_RING_MS;
+            int payloadPos = findKeyColon(resp, "payload", cmdPos + 1, cmdEnd);
+            if (payloadPos >= 0 && payloadPos < cmdEnd && resp[payloadPos] == '{') {
+              int payloadEnd = findMatchingDelim(resp, payloadPos, '{', '}');
+              if (payloadEnd > payloadPos) {
+                long serverDur = 0;
+                if (extractJsonInt(resp, "duration_ms", payloadPos + 1, payloadEnd, serverDur)) {
+                  if (serverDur >= 1000 && serverDur <= 15000) durMs = serverDur;
+                }
+              }
+            }
+            lastExecutedCmdId = cmdId;
+            pendingBellAckCmdId = cmdId;
+            pendingBellAckDurationMs = (unsigned long)durMs;
+            // Start bell IMMEDIATELY — send ACK after relay turns OFF
+            // so blocking HTTPS never delays relay shutoff!
+            ringBell((unsigned long)durMs);
+          }
+          return;
         } else if (cmdType == "clear_schedule") {
-          clearScheduleData();
+          if (cmdId != lastExecutedCmdId) {
+            lastExecutedCmdId = cmdId;
+            clearScheduleData();
+          }
           sendCloudAck(true, -1, cmdId, "Schedule cleared from EEPROM");
         } else {
           sendCloudAck(false, -1, cmdId, String("Unknown command: ") + cmdType);
@@ -1035,6 +1059,19 @@ void setup() {
 void loop() {
   server.handleClient();
 
+  // Always turn relay OFF on exact millisecond BEFORE any network call
+  if (bellActive && millis() - bellStartedAt >= activeBellDurationMs) {
+    relayOff();
+    Serial.println("[BELL] Relay OFF");
+    if (pendingBellAckCmdId >= 0) {
+      long ackId = pendingBellAckCmdId;
+      unsigned long durSec = pendingBellAckDurationMs / 1000UL;
+      pendingBellAckCmdId = -1;
+      pendingBellAckDurationMs = 0;
+      sendCloudAck(true, -1, ackId, String("Bell rang for ") + durSec + " seconds");
+    }
+  }
+
   if (WiFi.status() != WL_CONNECTED) {
     relayOff();
     sophosLoggedIn = false;
@@ -1045,7 +1082,9 @@ void loop() {
       WiFi.disconnect();
       WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     }
-  } else {
+  } else if (!bellActive) {
+    // Pause blocking HTTPS calls while the bell is ringing so shutoff is EXACT!
+
     // Re-login to Sophos automatically if internet drops
     if (!internetReady && ENABLE_SOPHOS_LOGIN &&
         millis() - lastPortalAttempt >= PORTAL_RETRY_INTERVAL_MS) {
@@ -1071,11 +1110,6 @@ void loop() {
         pollCloudSync();
       }
     }
-  }
-
-  if (bellActive && millis() - bellStartedAt >= activeBellDurationMs) {
-    relayOff();
-    Serial.println("[BELL] Relay OFF");
   }
 
   if (millis() - lastScheduleCheck >= 500UL) {
