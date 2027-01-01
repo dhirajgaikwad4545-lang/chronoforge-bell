@@ -31,6 +31,7 @@
 #include <WiFiClientSecure.h>
 #include <EEPROM.h>
 #include <time.h>
+#include <sys/time.h>
 
 // ============================================================================
 // CONFIGURATION — Edit these locally in Arduino IDE before flashing
@@ -66,7 +67,7 @@ const unsigned long WIFI_RETRY_MS             = 15000UL;
 #define EEPROM_SIZE       4096
 #define MAX_SCHEDULES     50
 
-const char* FIRMWARE_VERSION = "ChronoForge ESP8266 v2.1 Sophos";
+const char* FIRMWARE_VERSION = "ChronoForge ESP8266 v2.2 ReliableTime";
 
 // ============================================================================
 // DATA STRUCTURES
@@ -161,6 +162,64 @@ String getFormattedTime() {
   char buffer[40];
   strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &t);
   return String(buffer);
+}
+
+// Convert civil date (YYYY-MM-DD) to days since 1970-01-01 (Howard Hinnant algorithm)
+long daysFromCivil(int y, unsigned m, unsigned d) {
+  y -= (m <= 2);
+  const long era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = (unsigned)(y - era * 400);
+  const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + (long)doe - 719468;
+}
+
+// Fallback clock sync from backend ISO-8601 "server_time" (works even if UDP NTP 123 is blocked!)
+bool syncTimeFromServerIso(const String& iso) {
+  if (iso.length() < 19) return false;
+  if (!isDigit(iso[0]) || iso[4] != '-' || iso[7] != '-' ||
+      (iso[10] != 'T' && iso[10] != ' ') || iso[13] != ':' || iso[16] != ':') {
+    return false;
+  }
+
+  int year  = iso.substring(0, 4).toInt();
+  int month = iso.substring(5, 7).toInt();
+  int day   = iso.substring(8, 10).toInt();
+  int hour  = iso.substring(11, 13).toInt();
+  int min   = iso.substring(14, 16).toInt();
+  int sec   = iso.substring(17, 19).toInt();
+
+  if (year < 2024 || month < 1 || month > 12 || day < 1 || day > 31 ||
+      hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 59) {
+    return false;
+  }
+
+  // Parse timezone offset suffix if present (e.g. "Z", "+00:00", "+05:30", "-04:00")
+  long tzOffsetSeconds = 0;
+  if (iso.length() >= 25 && (iso[19] == '+' || iso[19] == '-')) {
+    int sign = (iso[19] == '+') ? 1 : -1;
+    int offH = iso.substring(20, 22).toInt();
+    int offM = iso.substring(23, 25).toInt();
+    tzOffsetSeconds = sign * ((offH * 3600L) + (offM * 60L));
+  }
+
+  long days = daysFromCivil(year, (unsigned)month, (unsigned)day);
+  time_t localAsUtc = (time_t)(days * 86400LL + hour * 3600LL + min * 60LL + sec);
+  time_t utcEpoch = localAsUtc - tzOffsetSeconds;
+
+  if (utcEpoch < 1700000000) return false;
+
+  time_t current = time(nullptr);
+  // Update if unsynced or drifted by more than 60 seconds
+  if (current < 1700000000 || labs((long)(utcEpoch - current)) > 60) {
+    struct timeval tv;
+    tv.tv_sec = utcEpoch;
+    tv.tv_usec = 0;
+    settimeofday(&tv, nullptr);
+    Serial.printf("[TIME] Fallback synced from Render server_time (%s) -> IST %s\n",
+                  iso.c_str(), getFormattedTime().c_str());
+  }
+  return true;
 }
 
 String urlEncode(const String& value) {
@@ -659,6 +718,17 @@ bool parseAndSaveScheduleJSON(const String& body, long versionOverride, String& 
 
   Serial.printf("[SCHEDULE] Saved %u items (version v%u)\n",
                 data.count, data.scheduleVersion);
+  struct tm nowTm;
+  if (getValidTime(nowTm)) {
+    const char* todayName = dayNames[nowTm.tm_wday];
+    Serial.printf("[SCHEDULE] Today (%s) end times:", todayName);
+    for (int i = 0; i < data.count; i++) {
+      if (strcmp(data.items[i].day, todayName) == 0) {
+        Serial.printf(" %s", data.items[i].end);
+      }
+    }
+    Serial.println();
+  }
   return true;
 }
 
@@ -900,13 +970,21 @@ void pollCloudSync() {
   }
 
   internetReady = true;
-  String nowStr = getFormattedTime();
-  lastCloudSyncAt = nowStr.length() ? nowStr : String(millis() / 1000) + "s";
 
   int rootStart = skipWhitespace(resp, 0, (int)resp.length());
   if (rootStart >= (int)resp.length() || resp[rootStart] != '{') return;
   int rootEnd = findMatchingDelim(resp, rootStart, '{', '}');
   if (rootEnd < 0) return;
+
+  // Fallback clock sync from Render server_time (fixes networks that block UDP NTP 123!)
+  String serverTimeIso = "";
+  if (extractJsonString(resp, "server_time", rootStart + 1, rootEnd, serverTimeIso)) {
+    if (!ntpConfigured) startNTP();
+    syncTimeFromServerIso(serverTimeIso);
+  }
+
+  String nowStr = getFormattedTime();
+  lastCloudSyncAt = nowStr.length() ? nowStr : String(millis() / 1000) + "s";
 
   bool needsUpdate = false;
   extractJsonBool(resp, "needs_schedule_update", rootStart + 1, rootEnd, needsUpdate);
@@ -1008,8 +1086,8 @@ void checkAutomaticSchedule() {
     if (lastTriggeredKey == String(key)) continue;
 
     lastTriggeredKey = key;
-    Serial.printf("[AUTO] Ringing for %s Period %s (%s)\n", today, s.period, s.end);
-    ringBell();
+    Serial.printf("[AUTO] Ringing 10s for %s Period %s (END %s)\n", today, s.period, s.end);
+    ringBell(BELL_RING_MS);
     break;
   }
 }
@@ -1027,6 +1105,9 @@ void setup() {
 
   EEPROM.begin(EEPROM_SIZE);
   loadSchedule();
+
+  // Always configure IST timezone (UTC+5:30) right away so server_time fallback formats in IST
+  startNTP();
 
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
