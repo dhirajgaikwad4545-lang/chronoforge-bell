@@ -1,26 +1,27 @@
 /*
   CHRONOFORGE - ESP8266 NODEMCU
-  Automatic Institutional Bell System (Dual-Mode: Direct LAN + Cloud Polling)
+  Automatic Institutional Bell System
+  (College Wi-Fi + Sophos/Cyberoam Captive Portal + Render Cloud Sync + Direct LAN)
 
   Features:
-  - Wi-Fi connection with auto-reconnect
-  - India Standard Time (UTC+5:30) using NTP
-  - Automatic bell at scheduled END time only
-  - Manual bell test: 10 seconds (non-blocking)
+  - College Wi-Fi connection with auto-reconnect
+  - Sophos / Cyberoam captive portal login (/login.xml, mode=191)
+    with fallback to /httpclient.html form POST
+  - Sophos session keepalive (/live, mode=192) so it stays logged in
+  - Connectivity check (http://connectivitycheck.gstatic.com/generate_204)
+  - Auto-retries NTP (IST UTC+5:30) right after Sophos login succeeds
+  - Render Cloud Polling over HTTPS (X-Device-Key auth)
   - Local HTTP API: /, /status, /time, /schedule (GET/POST),
-    /bell/test (GET/POST), /schedule/clear (GET/POST)
-  - Zero-dependency JSON parser for POST /schedule and Cloud Sync
-  - EEPROM persistence (survives reboot, up to 50 rows)
-  - Cloud Polling over HTTPS to Render (works from any Wi-Fi / behind NAT)
+    /bell/test (GET/POST), /schedule/clear (GET/POST), /portal/login
+  - Zero-dependency JSON parser (safe static buffer — no stack overflow!)
+  - EEPROM persistence (up to 50 schedule rows)
+  - Automatic bell at scheduled END time only
+  - Manual bell test: exact 10 seconds (non-blocking)
   - Relay OFF immediately when Wi-Fi disconnects
 
   SECURITY NOTE:
-  Never commit real Wi-Fi passwords, API keys, or captive portal passwords
-  to a public repository. Replace the placeholders below locally in Arduino IDE.
-
-  CAPTIVE PORTAL NOTE:
-  College Sophos/Cyberoam captive portal login is not enabled in this firmware
-  until your college's exact login endpoint and form fields are confirmed.
+  NEVER commit real Wi-Fi passwords, Sophos passwords, or DEVICE_API_KEY
+  to GitHub. Fill in the placeholders locally in Arduino IDE only.
 */
 
 #include <ESP8266WiFi.h>
@@ -32,33 +33,39 @@
 #include <time.h>
 
 // ============================================================================
-// CONFIGURATION — Edit these locally before flashing
+// CONFIGURATION — Edit these locally in Arduino IDE before flashing
 // ============================================================================
 
-const char* WIFI_SSID     = "YOUR_WIFI_SSID";
-const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
+// 1) College Wi-Fi
+const char* WIFI_SSID     = "YOUR_COLLEGE_WIFI_SSID";
+const char* WIFI_PASSWORD = "YOUR_COLLEGE_WIFI_PASSWORD";
 
-// Set to true when your website is published on Render (Cloud Polling Mode).
-// Local LAN endpoints (/status, /schedule, /bell/test) stay active either way!
-const bool ENABLE_CLOUD_SYNC = true;
+// 2) Sophos / Cyberoam Captive Portal
+const bool     ENABLE_SOPHOS_LOGIN = true;
+const char*    PORTAL_HOST         = "172.20.100.254";
+const uint16_t PORTAL_PORT         = 8090;
+const char*    SOPHOS_USERNAME     = "YOUR_SOPHOS_USERNAME";
+const char*    SOPHOS_PASSWORD     = "YOUR_SOPHOS_PASSWORD";
 
-// Your published Render URL (no trailing slash)
-// Example: "https://chronoforge-bell.onrender.com"
-const char* SERVER_BASE_URL = "https://YOUR-APP.onrender.com";
+// 3) Render Cloud Website Sync
+const bool  ENABLE_CLOUD_SYNC = true;
+const char* SERVER_BASE_URL   = "https://YOUR-APP.onrender.com"; // NO trailing slash
+const char* DEVICE_API_KEY    = "YOUR_DEVICE_API_KEY";           // From Settings page
 
-// Copy the Device API Key from Dashboard -> Settings (or Render DEVICE_API_KEY env var)
-const char* DEVICE_API_KEY  = "YOUR_DEVICE_API_KEY";
+// Timers
+const unsigned long SYNC_INTERVAL_MS          = 10000UL;  // Poll Render every 10s
+const unsigned long HEARTBEAT_INTERVAL_MS     = 30000UL;  // Heartbeat every 30s
+const unsigned long SOPHOS_KEEPALIVE_MS       = 150000UL; // Sophos /live every 2.5 min
+const unsigned long PORTAL_RETRY_INTERVAL_MS  = 60000UL;  // Retry login if offline every 60s
+const unsigned long WIFI_RETRY_MS             = 15000UL;
 
-const unsigned long SYNC_INTERVAL_MS      = 10000UL; // Poll for schedules/commands every 10s
-const unsigned long HEARTBEAT_INTERVAL_MS = 30000UL; // Send status heartbeat every 30s
-const unsigned long WIFI_RETRY_MS         = 15000UL;
-
+// Relay & EEPROM
 #define RELAY_PIN     D1
 #define BELL_RING_MS  10000UL
 #define EEPROM_SIZE   4096
 #define MAX_SCHEDULES 50
 
-const char* FIRMWARE_VERSION = "ChronoForge ESP8266 v2.0";
+const char* FIRMWARE_VERSION = "ChronoForge ESP8266 v2.1 Sophos";
 
 // ============================================================================
 // DATA STRUCTURES
@@ -90,10 +97,17 @@ unsigned long bellStartedAt = 0;
 String lastTriggeredKey = "";
 String lastCloudSyncAt = "";
 
+bool sophosLoggedIn = false;
+bool internetReady = false;
+bool ntpConfigured = false;
+String lastPortalStatus = "Not checked";
+
 unsigned long lastWiFiAttempt = 0;
 unsigned long lastScheduleCheck = 0;
 unsigned long lastSyncAt = 0;
 unsigned long lastHeartbeatAt = 0;
+unsigned long lastKeepaliveAt = 0;
+unsigned long lastPortalAttempt = 0;
 
 const char* dayNames[] = {
   "SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY",
@@ -114,11 +128,19 @@ void ringBell() {
     relayOff();
     return;
   }
-
   digitalWrite(RELAY_PIN, LOW); // Relay ON
   bellActive = true;
   bellStartedAt = millis();
   Serial.println("[BELL] Relay ON (10 seconds)");
+}
+
+void startNTP() {
+  configTime(19800, 0,
+             "pool.ntp.org",
+             "time.nist.gov",
+             "time.google.com");
+  ntpConfigured = true;
+  Serial.println("[NTP] Sync requested (IST UTC+5:30)");
 }
 
 bool getValidTime(struct tm &t) {
@@ -133,6 +155,223 @@ String getFormattedTime() {
   char buffer[40];
   strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &t);
   return String(buffer);
+}
+
+String urlEncode(const String& value) {
+  String encoded = "";
+  const char* hex = "0123456789ABCDEF";
+  for (unsigned int i = 0; i < value.length(); i++) {
+    unsigned char c = value[i];
+    if ((c >= 'a' && c <= 'z') ||
+        (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') ||
+        c == '-' || c == '_' || c == '.' || c == '~') {
+      encoded += (char)c;
+    } else {
+      encoded += '%';
+      encoded += hex[(c >> 4) & 0x0F];
+      encoded += hex[c & 0x0F];
+    }
+  }
+  return encoded;
+}
+
+// ============================================================================
+// SOPHOS / CYBEROAM CAPTIVE PORTAL LOGIN & KEEPALIVE
+// ============================================================================
+
+String portalBaseUrl() {
+  return String("https://") + PORTAL_HOST + ":" + String(PORTAL_PORT);
+}
+
+bool checkInternetAccess() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(5000);
+  http.useHTTP10(true);
+
+  if (!http.begin(client, "http://connectivitycheck.gstatic.com/generate_204")) {
+    return false;
+  }
+
+  int code = http.GET();
+  http.end();
+  Serial.printf("[NET] Connectivity check HTTP %d\n", code);
+
+  internetReady = (code == 204);
+  return internetReady;
+}
+
+// Primary Sophos/Cyberoam XML API login (mode=191 -> /login.xml)
+bool sophosXmlLogin() {
+  WiFiClientSecure client;
+  client.setInsecure(); // College portal uses a self-signed certificate
+
+  HTTPClient https;
+  https.setTimeout(10000);
+  https.useHTTP10(true);
+
+  String url = portalBaseUrl() + "/login.xml";
+  String timestamp = String((unsigned long)time(nullptr) > 100000 ? (unsigned long)time(nullptr) : millis());
+  String body =
+    "mode=191&username=" + urlEncode(SOPHOS_USERNAME) +
+    "&password=" + urlEncode(SOPHOS_PASSWORD) +
+    "&a=" + timestamp +
+    "&producttype=0";
+
+  Serial.println("[SOPHOS] POST " + url);
+  if (!https.begin(client, url)) {
+    lastPortalStatus = "HTTPS begin failed";
+    return false;
+  }
+
+  https.addHeader("Content-Type", "application/x-www-form-urlencoded");
+  https.addHeader("User-Agent", "Mozilla/5.0");
+
+  int code = https.POST(body);
+  String resp = (code > 0) ? https.getString() : "";
+  https.end();
+
+  Serial.printf("[SOPHOS] /login.xml HTTP %d\n", code);
+  if (code > 0 && resp.length() > 0) {
+    String lower = resp;
+    lower.toLowerCase();
+    Serial.println("[SOPHOS] Response: " + resp.substring(0, 180));
+
+    if (lower.indexOf("live") >= 0 || lower.indexOf("signed in") >= 0) {
+      lastPortalStatus = "Signed in (Sophos XML)";
+      return true;
+    }
+    if (lower.indexOf("maximum") >= 0) {
+      lastPortalStatus = "Max login limit reached";
+      return false;
+    }
+    if (lower.indexOf("incorrect") >= 0 || lower.indexOf("invalid") >= 0) {
+      lastPortalStatus = "Invalid Sophos username/password";
+      return false;
+    }
+  }
+
+  lastPortalStatus = "XML login HTTP " + String(code);
+  return false;
+}
+
+// Fallback legacy form POST to /httpclient.html
+bool sophosFormFallbackLogin() {
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  HTTPClient https;
+  https.setTimeout(10000);
+  https.useHTTP10(true);
+
+  String url = portalBaseUrl() + "/httpclient.html";
+  String body =
+    "username=" + urlEncode(SOPHOS_USERNAME) +
+    "&password=" + urlEncode(SOPHOS_PASSWORD) +
+    "&btnSubmit=Login";
+
+  Serial.println("[SOPHOS] Fallback POST " + url);
+  if (!https.begin(client, url)) {
+    return false;
+  }
+
+  https.addHeader("Content-Type", "application/x-www-form-urlencoded");
+  https.addHeader("User-Agent", "Mozilla/5.0");
+
+  int code = https.POST(body);
+  String resp = (code > 0) ? https.getString() : "";
+  https.end();
+
+  Serial.printf("[SOPHOS] /httpclient.html HTTP %d\n", code);
+  String lower = resp;
+  lower.toLowerCase();
+  return (lower.indexOf("logout") >= 0 ||
+          lower.indexOf("logged") >= 0 ||
+          lower.indexOf("success") >= 0 ||
+          lower.indexOf("live") >= 0);
+}
+
+bool ensureSophosLogin() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  if (!ENABLE_SOPHOS_LOGIN) {
+    sophosLoggedIn = false;
+    return checkInternetAccess();
+  }
+
+  if (strcmp(SOPHOS_USERNAME, "YOUR_SOPHOS_USERNAME") == 0) {
+    lastPortalStatus = "Set SOPHOS_USERNAME in sketch";
+    Serial.println("[SOPHOS] Skipping login — placeholder credentials");
+    return checkInternetAccess();
+  }
+
+  // If internet already works (e.g. session still active), skip re-login
+  if (checkInternetAccess()) {
+    sophosLoggedIn = true;
+    lastPortalStatus = "Internet active";
+    if (!ntpConfigured) startNTP();
+    return true;
+  }
+
+  bool ok = sophosXmlLogin();
+  if (!ok) {
+    ok = sophosFormFallbackLogin();
+  }
+
+  delay(1200);
+  if (checkInternetAccess()) {
+    sophosLoggedIn = true;
+    lastPortalStatus = "Logged in & online";
+    Serial.println("[SOPHOS] SUCCESS — Internet is now active!");
+    startNTP(); // Re-sync NTP now that Sophos allows outbound traffic
+    lastKeepaliveAt = millis();
+    return true;
+  }
+
+  sophosLoggedIn = ok;
+  if (ok) {
+    Serial.println("[SOPHOS] Login accepted; waiting for internet check.");
+    startNTP();
+  } else {
+    Serial.println("[SOPHOS] Login failed: " + lastPortalStatus);
+  }
+  return ok;
+}
+
+void sendSophosKeepalive() {
+  if (!ENABLE_SOPHOS_LOGIN || WiFi.status() != WL_CONNECTED) return;
+  if (strcmp(SOPHOS_USERNAME, "YOUR_SOPHOS_USERNAME") == 0) return;
+
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  HTTPClient https;
+  https.setTimeout(6000);
+  https.useHTTP10(true);
+
+  String timestamp = String((unsigned long)time(nullptr) > 100000 ? (unsigned long)time(nullptr) : millis());
+  String url =
+    portalBaseUrl() + "/live?mode=192&username=" +
+    urlEncode(SOPHOS_USERNAME) + "&a=" + timestamp + "&producttype=0";
+
+  if (!https.begin(client, url)) return;
+  int code = https.GET();
+  String resp = (code > 0) ? https.getString() : "";
+  https.end();
+
+  String lower = resp;
+  lower.toLowerCase();
+  if (code == 200 && lower.indexOf("ack") >= 0) {
+    sophosLoggedIn = true;
+    lastPortalStatus = "Keepalive OK";
+    Serial.println("[SOPHOS] Keepalive ACK");
+  } else {
+    Serial.printf("[SOPHOS] Keepalive HTTP %d — will re-login\n", code);
+    ensureSophosLogin();
+  }
 }
 
 // ============================================================================
@@ -187,11 +426,8 @@ String jsonEscape(const char* input) {
 int skipWhitespace(const String& s, int pos, int endPos) {
   while (pos < endPos) {
     char c = s[pos];
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-      pos++;
-    } else {
-      break;
-    }
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') pos++;
+    else break;
   }
   return pos;
 }
@@ -204,23 +440,13 @@ int findMatchingDelim(const String& s, int openPos, char openChar, char closeCha
 
   for (int i = openPos; i < len; i++) {
     char c = s[i];
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (c == '\\' && inString) {
-      escaped = true;
-      continue;
-    }
-    if (c == '"') {
-      inString = !inString;
-      continue;
-    }
+    if (escaped) { escaped = false; continue; }
+    if (c == '\\' && inString) { escaped = true; continue; }
+    if (c == '"') { inString = !inString; continue; }
     if (inString) continue;
 
-    if (c == openChar) {
-      depth++;
-    } else if (c == closeChar) {
+    if (c == openChar) depth++;
+    else if (c == closeChar) {
       depth--;
       if (depth == 0) return i;
     }
@@ -237,14 +463,8 @@ int findKeyColon(const String& s, const char* key, int startPos, int endPos) {
 
   for (int i = startPos; i < endPos; i++) {
     char c = s[i];
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (c == '\\' && inString) {
-      escaped = true;
-      continue;
-    }
+    if (escaped) { escaped = false; continue; }
+    if (c == '\\' && inString) { escaped = true; continue; }
     if (!inString && depth == 0 && i + len <= endPos &&
         strncmp(s.c_str() + i, needle.c_str(), len) == 0) {
       int afterKey = skipWhitespace(s, i + len, endPos);
@@ -252,10 +472,7 @@ int findKeyColon(const String& s, const char* key, int startPos, int endPos) {
         return skipWhitespace(s, afterKey + 1, endPos);
       }
     }
-    if (c == '"') {
-      inString = !inString;
-      continue;
-    }
+    if (c == '"') { inString = !inString; continue; }
     if (!inString) {
       if (c == '{' || c == '[') depth++;
       else if (c == '}' || c == ']') depth--;
@@ -274,18 +491,12 @@ bool extractJsonString(const String& s, const char* key, int startPos, int endPo
     char c = s[i];
     if (escaped) {
       if (c == '"' || c == '\\' || c == '/') out += c;
-      else if (c == 'n') out += ' ';
-      else if (c == 't') out += ' ';
+      else if (c == 'n' || c == 't') out += ' ';
       escaped = false;
       continue;
     }
-    if (c == '\\') {
-      escaped = true;
-      continue;
-    }
-    if (c == '"') {
-      return true;
-    }
+    if (c == '\\') { escaped = true; continue; }
+    if (c == '"') return true;
     out += c;
   }
   return false;
@@ -297,10 +508,7 @@ bool extractJsonInt(const String& s, const char* key, int startPos, int endPos, 
 
   bool neg = false;
   int i = valPos;
-  if (s[i] == '-') {
-    neg = true;
-    i++;
-  }
+  if (s[i] == '-') { neg = true; i++; }
   if (i >= endPos || !isDigit(s[i])) return false;
 
   long val = 0;
@@ -315,14 +523,8 @@ bool extractJsonInt(const String& s, const char* key, int startPos, int endPos, 
 bool extractJsonBool(const String& s, const char* key, int startPos, int endPos, bool& out) {
   int valPos = findKeyColon(s, key, startPos, endPos);
   if (valPos < 0 || valPos >= endPos) return false;
-  if (strncmp(s.c_str() + valPos, "true", 4) == 0) {
-    out = true;
-    return true;
-  }
-  if (strncmp(s.c_str() + valPos, "false", 5) == 0) {
-    out = false;
-    return true;
-  }
+  if (strncmp(s.c_str() + valPos, "true", 4) == 0) { out = true; return true; }
+  if (strncmp(s.c_str() + valPos, "false", 5) == 0) { out = false; return true; }
   return false;
 }
 
@@ -342,7 +544,6 @@ bool isValidHHMM(const String& value) {
   return hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59;
 }
 
-// Parses {"trigger_mode":"END_TIME_ONLY","version":N,"items":[...]}
 bool parseAndSaveScheduleJSON(const String& body, long versionOverride, String& errorOut) {
   int rootStart = skipWhitespace(body, 0, (int)body.length());
   if (rootStart >= (int)body.length() || body[rootStart] != '{') {
@@ -391,10 +592,7 @@ bool parseAndSaveScheduleJSON(const String& body, long versionOverride, String& 
   while (pos < arrEnd) {
     pos = skipWhitespace(body, pos, arrEnd);
     if (pos >= arrEnd) break;
-    if (body[pos] == ',') {
-      pos++;
-      continue;
-    }
+    if (body[pos] == ',') { pos++; continue; }
     if (body[pos] != '{') {
       errorOut = "Expected schedule item object";
       return false;
@@ -409,22 +607,15 @@ bool parseAndSaveScheduleJSON(const String& body, long versionOverride, String& 
     extractJsonString(body, "day", pos + 1, objEnd, day);
     if (!extractJsonString(body, "period", pos + 1, objEnd, period)) {
       long pNum = 0;
-      if (extractJsonInt(body, "period", pos + 1, objEnd, pNum)) {
-        period = String(pNum);
-      }
+      if (extractJsonInt(body, "period", pos + 1, objEnd, pNum)) period = String(pNum);
     }
     extractJsonString(body, "start", pos + 1, objEnd, start);
     extractJsonString(body, "end", pos + 1, objEnd, end);
     extractJsonString(body, "label", pos + 1, objEnd, label);
     extractJsonString(body, "tone", pos + 1, objEnd, tone);
 
-    day.trim();
-    day.toUpperCase();
-    period.trim();
-    start.trim();
-    end.trim();
-    label.trim();
-    tone.trim();
+    day.trim(); day.toUpperCase();
+    period.trim(); start.trim(); end.trim(); label.trim(); tone.trim();
 
     if (!isValidDayName(day) || period.length() == 0 ||
         !isValidHHMM(start) || !isValidHHMM(end)) {
@@ -454,14 +645,10 @@ bool parseAndSaveScheduleJSON(const String& body, long versionOverride, String& 
     return false;
   }
 
-  // Commit atomically after validation succeeds
   memcpy(data.items, temp, sizeof(temp));
   data.count = count;
-  if (parsedVersion >= 0) {
-    data.scheduleVersion = (uint16_t)parsedVersion;
-  } else {
-    data.scheduleVersion++;
-  }
+  if (parsedVersion >= 0) data.scheduleVersion = (uint16_t)parsedVersion;
+  else data.scheduleVersion++;
   saveSchedule();
 
   Serial.printf("[SCHEDULE] Saved %u items (version v%u)\n",
@@ -480,11 +667,12 @@ void sendStatus() {
   String json = "{";
   json += "\"device\":\"ChronoForge ESP8266\",";
   json += "\"firmware\":\"" + String(FIRMWARE_VERSION) + "\",";
-  json += "\"wifi\":\"";
-  json += (WiFi.status() == WL_CONNECTED ? "connected" : "disconnected");
-  json += "\",";
+  json += "\"wifi\":\"" + String(WiFi.status() == WL_CONNECTED ? "connected" : "disconnected") + "\",";
   json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
   json += "\"rssi\":" + String(WiFi.RSSI()) + ",";
+  json += "\"sophos_logged_in\":" + String(sophosLoggedIn ? "true" : "false") + ",";
+  json += "\"internet_ready\":" + String(internetReady ? "true" : "false") + ",";
+  json += "\"portal_status\":\"" + jsonEscape(lastPortalStatus.c_str()) + "\",";
   json += "\"bell_active\":" + String(bellActive ? "true" : "false") + ",";
   json += "\"time_valid\":" + String(timeValid ? "true" : "false") + ",";
   json += "\"schedule_count\":" + String(data.count) + ",";
@@ -499,12 +687,10 @@ void sendStatus() {
 void handleTime() {
   String formatted = getFormattedTime();
   if (formatted.length() == 0) {
-    server.send(503, "application/json",
-                "{\"error\":\"Time not synchronized\"}");
+    server.send(503, "application/json", "{\"error\":\"Time not synchronized\"}");
     return;
   }
-  server.send(200, "application/json",
-              String("{\"time\":\"") + formatted + "\"}");
+  server.send(200, "application/json", String("{\"time\":\"") + formatted + "\"}");
 }
 
 void handleScheduleGet() {
@@ -514,7 +700,6 @@ void handleScheduleGet() {
   for (int i = 0; i < data.count; i++) {
     if (i) json += ",";
     Schedule &s = data.items[i];
-
     json += "{\"day\":\"" + String(s.day) + "\",";
     json += "\"period\":\"" + String(s.period) + "\",";
     json += "\"start\":\"" + String(s.start) + "\",";
@@ -528,37 +713,29 @@ void handleScheduleGet() {
 
 void handleSchedulePost() {
   if (!server.hasArg("plain")) {
-    server.send(400, "application/json",
-                "{\"success\":false,\"error\":\"Empty request body\"}");
+    server.send(400, "application/json", "{\"success\":false,\"error\":\"Empty request body\"}");
     return;
   }
 
-  String body = server.arg("plain");
   String errorMsg;
-
-  if (!parseAndSaveScheduleJSON(body, -1, errorMsg)) {
-    String resp = "{\"success\":false,\"error\":\"" + jsonEscape(errorMsg.c_str()) + "\"}";
-    server.send(400, "application/json", resp);
+  if (!parseAndSaveScheduleJSON(server.arg("plain"), -1, errorMsg)) {
+    server.send(400, "application/json",
+                "{\"success\":false,\"error\":\"" + jsonEscape(errorMsg.c_str()) + "\"}");
     return;
   }
 
-  String resp = "{";
-  resp += "\"success\":true,";
-  resp += "\"acknowledged\":true,";
+  String resp = "{\"success\":true,\"acknowledged\":true,";
   resp += "\"message\":\"Schedule saved on ESP8266\",";
   resp += "\"schedule_count\":" + String(data.count) + ",";
-  resp += "\"schedule_version\":" + String(data.scheduleVersion);
-  resp += "}";
+  resp += "\"schedule_version\":" + String(data.scheduleVersion) + "}";
   server.send(200, "application/json", resp);
 }
 
 void handleBellTest() {
   if (WiFi.status() != WL_CONNECTED) {
-    server.send(503, "application/json",
-                "{\"success\":false,\"error\":\"Wi-Fi disconnected\"}");
+    server.send(503, "application/json", "{\"success\":false,\"error\":\"Wi-Fi disconnected\"}");
     return;
   }
-
   ringBell();
   server.send(200, "application/json",
               "{\"success\":true,\"duration_ms\":10000,\"message\":\"Bell ringing for 10 seconds\"}");
@@ -570,10 +747,18 @@ void handleScheduleClear() {
               "{\"success\":true,\"schedule_count\":0,\"message\":\"Schedule cleared\"}");
 }
 
+void handlePortalLoginRoute() {
+  bool ok = ensureSophosLogin();
+  String resp = "{\"success\":" + String(ok ? "true" : "false") + ",";
+  resp += "\"internet_ready\":" + String(internetReady ? "true" : "false") + ",";
+  resp += "\"status\":\"" + jsonEscape(lastPortalStatus.c_str()) + "\"}";
+  server.send(ok ? 200 : 502, "application/json", resp);
+}
+
 void setupRoutes() {
   server.on("/", HTTP_GET, []() {
     server.send(200, "text/plain",
-      "ChronoForge ESP8266 v2.0 is running. Endpoints: /status, /time, /schedule, /bell/test, /schedule/clear");
+      "ChronoForge ESP8266 v2.1 (Sophos) running. Endpoints: /status, /time, /schedule, /bell/test, /schedule/clear, /portal/login");
   });
 
   server.on("/status", HTTP_GET, sendStatus);
@@ -584,6 +769,8 @@ void setupRoutes() {
   server.on("/bell/test", HTTP_POST, handleBellTest);
   server.on("/schedule/clear", HTTP_GET, handleScheduleClear);
   server.on("/schedule/clear", HTTP_POST, handleScheduleClear);
+  server.on("/portal/login", HTTP_GET, handlePortalLoginRoute);
+  server.on("/portal/login", HTTP_POST, handlePortalLoginRoute);
 
   server.begin();
 }
@@ -604,18 +791,21 @@ bool cloudHttpRequest(const String& method, const String& path,
     return false;
   }
 
-  String url = String(SERVER_BASE_URL) + path;
+  String base = String(SERVER_BASE_URL);
+  base.trim();
+  while (base.endsWith("/")) {
+    base.remove(base.length() - 1);
+  }
+  String url = base + path;
   HTTPClient http;
   http.useHTTP10(true);
-  http.setTimeout(6000);
+  http.setTimeout(7000);
 
   WiFiClient plainClient;
   WiFiClientSecure secureClient;
 
   bool begun = false;
   if (isHttpsServer()) {
-    // Note: For strict certificate pinning on production deployments, replace
-    // setInsecure() with secureClient.setTrustAnchors(&cert) using Render's CA.
     secureClient.setInsecure();
     begun = http.begin(secureClient, url);
   } else {
@@ -630,11 +820,7 @@ bool cloudHttpRequest(const String& method, const String& path,
   http.addHeader("X-Device-Key", DEVICE_API_KEY);
   http.addHeader("Content-Type", "application/json");
 
-  if (method == "POST") {
-    statusOut = http.POST(body);
-  } else {
-    statusOut = http.GET();
-  }
+  statusOut = (method == "POST") ? http.POST(body) : http.GET();
 
   if (statusOut > 0) {
     responseOut = http.getString();
@@ -642,6 +828,7 @@ bool cloudHttpRequest(const String& method, const String& path,
     Serial.printf("[CLOUD] %s %s failed: %s\n",
                   method.c_str(), path.c_str(),
                   http.errorToString(statusOut).c_str());
+    internetReady = false; // Trigger Sophos re-login check on next retry window
   }
 
   http.end();
@@ -670,6 +857,7 @@ void sendCloudHeartbeat() {
   if (cloudHttpRequest("POST", "/api/device/heartbeat", payload, code, resp)) {
     if (code == 200) {
       lastCloudSyncAt = nowStr.length() ? nowStr : String(millis() / 1000) + "s";
+      internetReady = true;
     } else {
       Serial.printf("[CLOUD] Heartbeat HTTP %d: %s\n", code, resp.c_str());
     }
@@ -705,6 +893,7 @@ void pollCloudSync() {
     return;
   }
 
+  internetReady = true;
   String nowStr = getFormattedTime();
   lastCloudSyncAt = nowStr.length() ? nowStr : String(millis() / 1000) + "s";
 
@@ -713,7 +902,6 @@ void pollCloudSync() {
   int rootEnd = findMatchingDelim(resp, rootStart, '{', '}');
   if (rootEnd < 0) return;
 
-  // 1) Check if a new schedule version is waiting
   bool needsUpdate = false;
   extractJsonBool(resp, "needs_schedule_update", rootStart + 1, rootEnd, needsUpdate);
   if (needsUpdate) {
@@ -729,7 +917,6 @@ void pollCloudSync() {
     }
   }
 
-  // 2) Check for pending command (bell_test / clear_schedule)
   int cmdPos = findKeyColon(resp, "pending_command", rootStart + 1, rootEnd);
   if (cmdPos >= 0 && cmdPos < rootEnd && resp[cmdPos] == '{') {
     int cmdEnd = findMatchingDelim(resp, cmdPos, '{', '}');
@@ -797,7 +984,7 @@ void checkAutomaticSchedule() {
 
 void setup() {
   Serial.begin(115200);
-  delay(200);
+  delay(250);
 
   pinMode(RELAY_PIN, OUTPUT);
   relayOff();
@@ -811,7 +998,7 @@ void setup() {
 
   Serial.print("[WIFI] Connecting");
   unsigned long started = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - started < 20000UL) {
+  while (WiFi.status() != WL_CONNECTED && millis() - started < 25000UL) {
     delay(500);
     Serial.print(".");
   }
@@ -821,18 +1008,21 @@ void setup() {
     Serial.print("[WIFI] Connected. IP: ");
     Serial.println(WiFi.localIP());
 
-    // India Standard Time: UTC +5:30
-    configTime(19800, 0,
-               "pool.ntp.org",
-               "time.nist.gov",
-               "time.google.com");
+    // Login to college Sophos portal BEFORE starting NTP & Render sync
+    ensureSophosLogin();
+    lastPortalAttempt = millis();
+    lastKeepaliveAt = millis();
+
+    if (!ntpConfigured) {
+      startNTP();
+    }
   } else {
     Serial.println("[WIFI] Not connected yet — will keep retrying.");
   }
 
   setupRoutes();
 
-  if (ENABLE_CLOUD_SYNC && WiFi.status() == WL_CONNECTED) {
+  if (ENABLE_CLOUD_SYNC && WiFi.status() == WL_CONNECTED && internetReady) {
     sendCloudHeartbeat();
     lastHeartbeatAt = millis();
     lastSyncAt = millis();
@@ -844,20 +1034,39 @@ void loop() {
 
   if (WiFi.status() != WL_CONNECTED) {
     relayOff();
+    sophosLoggedIn = false;
+    internetReady = false;
 
     if (millis() - lastWiFiAttempt > WIFI_RETRY_MS) {
       lastWiFiAttempt = millis();
       WiFi.disconnect();
       WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     }
-  } else if (ENABLE_CLOUD_SYNC) {
-    if (millis() - lastHeartbeatAt >= HEARTBEAT_INTERVAL_MS) {
-      lastHeartbeatAt = millis();
-      sendCloudHeartbeat();
+  } else {
+    // Re-login to Sophos automatically if internet drops
+    if (!internetReady && ENABLE_SOPHOS_LOGIN &&
+        millis() - lastPortalAttempt >= PORTAL_RETRY_INTERVAL_MS) {
+      lastPortalAttempt = millis();
+      ensureSophosLogin();
     }
-    if (millis() - lastSyncAt >= SYNC_INTERVAL_MS) {
-      lastSyncAt = millis();
-      pollCloudSync();
+
+    // Keep Sophos session alive so it doesn't log the ESP8266 out
+    if (ENABLE_SOPHOS_LOGIN && internetReady &&
+        millis() - lastKeepaliveAt >= SOPHOS_KEEPALIVE_MS) {
+      lastKeepaliveAt = millis();
+      sendSophosKeepalive();
+    }
+
+    // Cloud polling sync to Render
+    if (ENABLE_CLOUD_SYNC && internetReady) {
+      if (millis() - lastHeartbeatAt >= HEARTBEAT_INTERVAL_MS) {
+        lastHeartbeatAt = millis();
+        sendCloudHeartbeat();
+      }
+      if (millis() - lastSyncAt >= SYNC_INTERVAL_MS) {
+        lastSyncAt = millis();
+        pollCloudSync();
+      }
     }
   }
 

@@ -428,7 +428,15 @@ def bool_setting(value):
     )
 
 
+IS_CLOUD_HOST = (
+    os.environ.get("RENDER", "").strip().lower() in ("true", "1")
+    or os.environ.get("CLOUD_ONLY", "").strip().lower() in ("true", "1")
+)
+
+
 def get_connection_mode():
+    if IS_CLOUD_HOST:
+        return "cloud"
     mode = str(get_setting("connection_mode", "cloud")).strip().lower()
     return mode if mode in ("cloud", "lan") else "cloud"
 
@@ -3658,6 +3666,9 @@ def status():
             "connection_mode":
                 get_connection_mode(),
 
+            "is_cloud_host":
+                IS_CLOUD_HOST,
+
             "mock_mode":
                 bool_setting(
                     get_setting(
@@ -4900,6 +4911,9 @@ def get_settings():
         "connection_mode":
             get_connection_mode(),
 
+        "is_cloud_host":
+            IS_CLOUD_HOST,
+
         "device_api_key":
             get_effective_device_api_key(),
 
@@ -4972,6 +4986,11 @@ def save_settings():
 
     if "connection_mode" in data:
         mode = str(data["connection_mode"]).strip().lower()
+        if IS_CLOUD_HOST and mode == "lan":
+            return jsonify({
+                "success": False,
+                "message": "Direct LAN mode is not available on Render because cloud servers cannot reach private Wi-Fi IPs (192.168.x.x). Keep Cloud Polling enabled."
+            }), 400
         if mode in ("cloud", "lan"):
             set_setting("connection_mode", mode)
 

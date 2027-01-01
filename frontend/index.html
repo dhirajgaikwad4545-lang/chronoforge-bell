@@ -405,9 +405,12 @@
           <span>Connection Mode</span>
           <select id="cfgConnectionMode">
             <option value="cloud">Cloud Polling (Render / Public HTTPS — ESP8266 connects outbound)</option>
-            <option value="lan">Direct LAN (Same Wi-Fi — Backend calls ESP8266 IP directly)</option>
+            <option value="lan" id="optLanMode">Direct LAN (Same Wi-Fi — Backend calls ESP8266 IP directly)</option>
           </select>
         </label>
+        <p class="settings-note" id="cloudHostNotice" hidden>
+          Hosted on Render — <strong>Cloud Polling</strong> is locked ON automatically because Render cannot reach private Wi-Fi IPs (like <code>192.168.x.x</code>). Direct LAN works only when running <code>python app.py</code> locally on the same Wi-Fi.
+        </p>
 
         <div id="cloudSettingsGroup">
           <label class="field">

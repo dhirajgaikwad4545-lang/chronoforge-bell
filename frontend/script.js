@@ -3798,8 +3798,16 @@ async function loadSettings() {
 
     if ($("#cfgConnectionMode")) {
 
+      const isCloudHost = Boolean(config.is_cloud_host);
       $("#cfgConnectionMode").value =
-        config.connection_mode || "cloud";
+        isCloudHost ? "cloud" : (config.connection_mode || "cloud");
+      $("#cfgConnectionMode").disabled = isCloudHost;
+
+      const optLan = $("#optLanMode");
+      if (optLan) optLan.disabled = isCloudHost;
+
+      const notice = $("#cloudHostNotice");
+      if (notice) notice.hidden = !isCloudHost;
 
     }
 
